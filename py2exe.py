@@ -5,6 +5,7 @@ import threading
 import os
 import sys
 import shutil
+import textwrap
 import ctypes
 from ctypes import wintypes
 
@@ -253,12 +254,13 @@ class PyToExePackager(tk.Tk):
         try:
             python_exe = self.get_python_executable()
             file_name = os.path.splitext(os.path.basename(py_file))[0]
+            build_temp_dir = os.path.join(output_dir, "build_temp")
             
             cmd = [
                 python_exe, "-m", "PyInstaller",
                 "--onefile",
                 "--distpath", output_dir,
-                "--workpath", os.path.join(output_dir, "build_temp"),
+                "--workpath", build_temp_dir,
                 "--specpath", output_dir,
                 "--noconfirm",
             ]
@@ -272,9 +274,13 @@ class PyToExePackager(tk.Tk):
                 if os.path.exists(icon_file):
                     if icon_file.lower().endswith('.ico'):
                         cmd.extend(["--icon", icon_file])
+                        runtime_hook = self.create_icon_runtime_hook(icon_file, build_temp_dir, file_name)
+                        cmd.extend(["--runtime-hook", runtime_hook])
+                        cmd.extend(["--add-data", f"{icon_file};_pyicon"])
                         self.log(f"🔧 正在应用自定义图标: {os.path.basename(icon_file)}")
                         self.log(f"📁 图标文件路径: {icon_file}")
                         self.log(f"📊 文件大小: {os.path.getsize(icon_file)} 字节")
+                        self.log("🪟 已注入运行时图标钩子，窗口左上角和任务栏图标也会使用该 ico。")
                     else:
                         self.log(f"❌ 图标文件 {icon_file} 不是.ico格式，图标设置将失败。", "error")
                 else:
@@ -350,6 +356,82 @@ class PyToExePackager(tk.Tk):
         except Exception as e:
             self.log(f"❌ 刷新图标缓存失败: {str(e)}", "warning")
 
+    def create_icon_runtime_hook(self, icon_file, build_temp_dir, app_name):
+        """生成PyInstaller运行时钩子，让Tk窗口和任务栏也使用同一个图标"""
+        os.makedirs(build_temp_dir, exist_ok=True)
+        hook_path = os.path.join(build_temp_dir, "pyinstaller_icon_runtime_hook.py")
+        icon_name = os.path.basename(icon_file)
+        app_id = f"PyToExe.{app_name}"
+
+        hook_code = textwrap.dedent(f"""
+            import ctypes
+            import os
+            import sys
+
+            _ICON_RELATIVE = os.path.join("_pyicon", {icon_name!r})
+            _APP_ID = {app_id!r}
+
+            def _bundle_dir():
+                if getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"):
+                    return sys._MEIPASS
+                return os.path.dirname(os.path.abspath(__file__))
+
+            def _icon_path():
+                return os.path.join(_bundle_dir(), _ICON_RELATIVE)
+
+            def _set_app_id():
+                if os.name != "nt":
+                    return
+                try:
+                    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(_APP_ID)
+                except Exception:
+                    pass
+
+            def _apply_icon(win):
+                icon_path = _icon_path()
+                if not os.path.exists(icon_path):
+                    return
+                for method_name in ("iconbitmap", "wm_iconbitmap"):
+                    try:
+                        getattr(win, method_name)(icon_path)
+                    except Exception:
+                        pass
+
+            def _patch_tkinter():
+                try:
+                    import tkinter as tk
+                except Exception:
+                    return
+
+                def _wrap_init(original):
+                    def _init(self, *args, **kwargs):
+                        original(self, *args, **kwargs)
+                        try:
+                            _apply_icon(self)
+                        except Exception:
+                            pass
+                        try:
+                            self.after_idle(lambda: _apply_icon(self))
+                        except Exception:
+                            pass
+                    return _init
+
+                for cls_name in ("Tk", "Toplevel"):
+                    try:
+                        cls = getattr(tk, cls_name)
+                        cls.__init__ = _wrap_init(cls.__init__)
+                    except Exception:
+                        pass
+
+            _set_app_id()
+            _patch_tkinter()
+        """).lstrip()
+
+        with open(hook_path, "w", encoding="utf-8") as hook_file:
+            hook_file.write(hook_code)
+
+        return hook_path
+
     def show_success_message(self, exe_path, icon_file):
         """显示成功消息，根据是否有图标文件显示不同的提示"""
         # 获取exe文件所在的目录
@@ -360,7 +442,7 @@ class PyToExePackager(tk.Tk):
         if icon_file:
             msg += "【关于图标】\n"
             msg += "1. 如果资源管理器中图标未变，请重启电脑或等待几分钟刷新图标缓存。\n"
-            msg += "2. 确保使用的是真正的 .ico 格式文件，不是其他格式改后缀的文件。\n"
+            msg += "2. 运行后的窗口左上角和任务栏图标也会使用同一个 .ico 文件。\n"
             msg += "3. 已尝试自动刷新Windows图标缓存，可能需要几秒钟才能生效。\n"
         
         msg += "\n是否打开输出目录？"
